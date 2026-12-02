@@ -1,6 +1,7 @@
 import type { WorkerEnv } from "../alchemy.run.ts";
 import { HOME, SOURCES } from "./config.ts";
 import { dashboard, FAVICON_SVG } from "./dashboard.ts";
+import { APPLE_TOUCH_ICON_PNG_B64, FAVICON_32_PNG_B64, pngResponse } from "./icons.ts";
 import { claimAndNotify, TOUCH_EVERY_MS } from "./jobs.ts";
 import { enqueue, handleNotifyBatch, jobMessages, type NotifyMessage } from "./notify.ts";
 import { fetchSource } from "./sources.ts";
@@ -170,11 +171,15 @@ export default {
     if (url.pathname === "/") return dashboard(env);
     const subscriberPage = await handleSubscriberRoute(request, env, url);
     if (subscriberPage) return subscriberPage;
-    // Browsers also ask for /favicon.ico on their own; answer both with the SVG.
-    if (url.pathname === "/favicon.svg" || url.pathname === "/favicon.ico")
+    // Icons. Browsers also request /favicon.ico and the apple-touch-icon paths on their own; those get
+    // PNGs, since Safari and iOS don't accept an SVG there.
+    if (url.pathname === "/favicon.svg")
       return new Response(FAVICON_SVG, {
         headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" },
       });
+    if (url.pathname === "/favicon.ico" || url.pathname === "/favicon-32.png") return pngResponse(FAVICON_32_PNG_B64);
+    if (url.pathname === "/apple-touch-icon.png" || url.pathname === "/apple-touch-icon-precomposed.png")
+      return pngResponse(APPLE_TOUCH_ICON_PNG_B64);
     return new Response("not found\n", { status: 404 });
   },
 
