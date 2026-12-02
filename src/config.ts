@@ -155,40 +155,8 @@ export const SOURCES: SourceConfig[] = [
 ];
 
 /**
- * Agencies whose interest-list emails are forwarded to announce@morgannstovold.com. An announcement from one
- * of these is stored and watched: reminders before it opens, and an "OPEN NOW" emergency push when
- * one of its `sources` (SOURCES names) shows the posting. Adding another agency's list = one entry.
- */
-export interface Announcer {
-  name: string;
-  /** Matched against the sender address. */
-  from: RegExp;
-  /** Senders from this agency that never send announcements (e.g. form-submission copies). */
-  notFrom?: RegExp;
-  sources: string[];
-}
-
-/**
- * Reminders before an announced opening, in minutes (24h, 3h, 10m). Ones within an hour of opening
- * push at priority 2 (repeat until acknowledged). REMINDER_OFFSETS_MIN in .env overrides the list.
- */
-export const REMINDERS_MIN = [1440, 180, 10];
-export const EMERGENCY_WITHIN_MIN = 60;
-
-/**
  * Push priority by job type. 911 EMT positions are the goal: emergency (2, repeats every 30s until you
  * acknowledge it). Firefighter trainee/recruit openings are nice-to-haves: normal (0, a regular
  * notification that respects your Pushover quiet hours). 1 = high (sounds through quiet hours).
  */
 export const PRIORITY = { emt: 2, ff: 0 } as const;
-
-export const ANNOUNCERS: Announcer[] = [
-  {
-    name: "Sac City Fire",
-    // TODO: check against a real Sac Fire email and tighten.
-    from: /@cityofsacramento\.(org|gov)$|sacfire/i,
-    // forms@cityofsacramento.org sends copies of form submissions, like your notification signup.
-    notFrom: /^forms@/i,
-    sources: ["Sac City Fire"],
-  },
-];

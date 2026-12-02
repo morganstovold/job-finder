@@ -27,7 +27,15 @@ export interface NotifyMessage {
   priority: Priority;
   /** Queues deliver at least once; a key already in the `sent` table is skipped. */
   dedupeKey: string;
+  /**
+   * Set for messages to someone who subscribed on the dashboard (not you): who to send to, and the
+   * links every subscriber email must carry. These never fall back to your Pushover or inbox.
+   */
+  subscriber?: { id: number; address: string; unsubscribeUrl?: string };
 }
+
+/** A subscriber message gets this many tries, then is dropped (it never uses your alerts' fallbacks). */
+const SUBSCRIBER_TRIES = 3;
 
 /** Retry delays for a failed send, by attempt. Alerts are time-critical, so start short. */
 const RETRY_DELAYS_S = [10, 30, 60, 120, 300, 600, 900, 1800];
@@ -57,12 +65,12 @@ export const CATEGORY_LABEL = { emt: "EMT", ff: "FF Recruit" } as const;
 
 const label = (j: Job) => CATEGORY_LABEL[j.category ?? "emt"];
 
-const subjectFor = (jobs: Job[], prefix?: string) => {
+const subjectFor = (jobs: Job[]) => {
   const cats = new Set(jobs.map((j) => j.category ?? "emt"));
   if (jobs.length === 1) {
     const [j] = jobs;
     const noun = j.category === "ff" ? "New firefighter recruit opening" : "New EMT job";
-    return `${prefix ?? `${noun}: `}${j.title} - ${j.employer}`;
+    return `${noun}: ${j.title} - ${j.employer}`;
   }
   const what =
     cats.size > 1
@@ -70,29 +78,25 @@ const subjectFor = (jobs: Job[], prefix?: string) => {
       : cats.has("ff")
         ? `${jobs.length} new firefighter recruit openings near ${HOME.label}`
         : `${jobs.length} new EMT jobs near ${HOME.label}`;
-  return `${prefix ?? ""}${what}`;
+  return what;
 };
 
 /**
  * Messages for newly found jobs: one push each (at its job type's priority) plus one summary email.
  * `claimedAt` goes into the dedupe keys, so a job re-alerted after a 24h absence isn't skipped as a repeat.
  */
-export function jobMessages(
-  jobs: Job[],
-  opts: { priority?: (j: Job) => Priority; prefix?: string; claimedAt?: number } = {},
-) {
+export function jobMessages(jobs: Job[], opts: { priority?: (j: Job) => Priority; claimedAt?: number } = {}) {
   if (!jobs.length) return [];
   const priority = opts.priority ?? priorityOf;
-  const title = (j: Job) => `${opts.prefix ?? ""}${j.title}`;
-  const subject = subjectFor(jobs, opts.prefix);
-  const keySuffix = `${opts.prefix ? ":open" : ""}${opts.claimedAt ? `:${opts.claimedAt}` : ""}`;
+  const subject = subjectFor(jobs);
+  const keySuffix = opts.claimedAt ? `:${opts.claimedAt}` : "";
   const html = `<div style="font-family:system-ui,sans-serif;max-width:600px">
   <h2 style="margin:0 0 12px">${esc(subject)}</h2>
   ${jobs
     .map(
       (j) => `<div style="padding:12px 0;border-top:1px solid #ddd">
     <span style="font-size:12px;font-weight:600;color:#555">${esc(label(j))}</span><br>
-    <a href="${esc(j.url)}" style="font-size:17px;font-weight:600">${esc(title(j))}</a><br>
+    <a href="${esc(j.url)}" style="font-size:17px;font-weight:600">${esc(j.title)}</a><br>
     <span>${esc([j.employer, j.location].filter(Boolean).join(" - "))}</span><br>
     <span style="color:#666;font-size:13px">${esc([j.detail, j.postedAt && `posted ${j.postedAt.slice(0, 10)}`, `via ${j.source}`].filter(Boolean).join(" · "))}</span>
   </div>`,
@@ -103,7 +107,7 @@ export function jobMessages(
   return [
     ...jobs.slice(0, 10).map((j): NotifyMessage => ({
       kind: "push",
-      title: `${opts.prefix ?? ""}${label(j)}: ${j.employer} - ${j.title}`,
+      title: `${label(j)}: ${j.employer} - ${j.title}`,
       body: [j.location, j.detail].filter(Boolean).join(" · "),
       url: j.url,
       urlTitle: "Apply",
@@ -122,17 +126,27 @@ export function jobMessages(
 }
 
 export async function enqueue(env: WorkerEnv, messages: NotifyMessage[]) {
-  if (messages.length) await env.NOTIFY.sendBatch(messages.map((body) => ({ body })));
+  // sendBatch takes at most 100 messages (and 256 KB) per call.
+  for (let i = 0; i < messages.length; i += 50)
+    await env.NOTIFY.sendBatch(messages.slice(i, i + 50).map((body) => ({ body })));
 }
 
-export async function sendEmail(env: WorkerEnv, subject: string, text: string, html?: string) {
-  if (!env.NOTIFY_EMAIL) return;
+export async function sendEmail(
+  env: WorkerEnv,
+  subject: string,
+  text: string,
+  html?: string,
+  opts: { to?: string; headers?: Record<string, string> } = {},
+) {
+  const to = opts.to ?? env.NOTIFY_EMAIL;
+  if (!to) return;
   await env.EMAIL.send({
     from: { email: env.FROM_EMAIL, name: "EMT Job Watch" },
-    to: env.NOTIFY_EMAIL,
+    to,
     subject,
     text,
     html: html ?? `<pre style="font-family:system-ui,sans-serif;white-space:pre-wrap">${esc(text)}</pre>`,
+    ...(opts.headers ? { headers: opts.headers } : {}),
   });
 }
 
@@ -140,12 +154,13 @@ export async function sendEmail(env: WorkerEnv, subject: string, text: string, h
 export async function sendPush(
   env: WorkerEnv,
   m: Pick<NotifyMessage, "title" | "body" | "url" | "urlTitle" | "priority">,
+  user = env.PUSHOVER_USER,
 ) {
-  if (!env.PUSHOVER_TOKEN || !env.PUSHOVER_USER) return;
+  if (!env.PUSHOVER_TOKEN || !user) return;
   const link = m.url || env.DASHBOARD_URL;
   const body = new URLSearchParams({
     token: env.PUSHOVER_TOKEN,
-    user: env.PUSHOVER_USER,
+    user,
     title: m.title.slice(0, 250),
     message: `${esc(m.body || " ")}\n\n<a href="${esc(env.DASHBOARD_URL)}">Dashboard</a>`.slice(0, 1024),
     html: "1",
@@ -161,8 +176,22 @@ export async function sendPush(
   if (!res.ok) throw new Error(`pushover ${res.status}: ${await res.text()}`);
 }
 
-const deliver = (env: WorkerEnv, m: NotifyMessage) =>
-  m.kind === "push" ? sendPush(env, m) : sendEmail(env, m.title, m.body, m.html);
+const deliver = (env: WorkerEnv, m: NotifyMessage) => {
+  const sub = m.subscriber;
+  if (m.kind === "push") return sendPush(env, m, sub ? sub.address : env.PUSHOVER_USER);
+  return sendEmail(env, m.title, m.body, m.html, {
+    to: sub?.address,
+    // One-click unsubscribe (Gmail/Yahoo show an Unsubscribe button for this).
+    headers: sub?.unsubscribeUrl
+      ? { "List-Unsubscribe": `<${sub.unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" }
+      : undefined,
+  });
+};
+
+/** Pushover says this subscriber's key is gone (they removed the app or unsubscribed): stop sending. */
+const isDeadPushoverUser = (err: string) => /pushover 400:.*user (identifier|key)/i.test(err);
+/** Cloudflare's daily sending cap for non-verified recipients: retrying won't help today. */
+const isDailyLimit = (err: string) => /E_DAILY_LIMIT_EXCEEDED|daily limit/i.test(err);
 
 /** The DLQ's last attempt goes over the other channel, so a dead Pushover still reaches the inbox. */
 const otherChannel = (env: WorkerEnv, m: NotifyMessage): NotifyMessage =>
@@ -181,6 +210,31 @@ const wasSent = async (env: WorkerEnv, key: string) =>
 const markSent = (env: WorkerEnv, key: string) =>
   env.DB.prepare(`INSERT OR IGNORE INTO sent (key, sent_at) VALUES (?, ?)`).bind(key, Date.now()).run();
 
+/** Subscriber messages: a few tries, then drop. Never falls back to your channels. */
+async function handleSubscriberMessage(env: WorkerEnv, msg: Message<NotifyMessage>, isDlq: boolean) {
+  const m = msg.body;
+  const sub = m.subscriber!;
+  try {
+    if (!(await wasSent(env, m.dedupeKey))) {
+      await deliver(env, m);
+      await markSent(env, m.dedupeKey);
+    }
+    msg.ack();
+  } catch (e) {
+    const err = (e as Error)?.message ?? String(e);
+    if (m.kind === "push" && isDeadPushoverUser(err)) {
+      await env.DB.prepare(`UPDATE subscribers SET status = 'unsubscribed' WHERE id = ?`).bind(sub.id).run();
+      console.log(`subscriber ${sub.id}: Pushover key no longer valid, unsubscribed`);
+      msg.ack();
+    } else if (isDlq || isDailyLimit(err) || msg.attempts >= SUBSCRIBER_TRIES) {
+      console.error(`subscriber ${sub.id} ${m.kind} dropped after ${msg.attempts} tries: ${err}`);
+      msg.ack();
+    } else {
+      msg.retry({ delaySeconds: RETRY_DELAYS_S[msg.attempts - 1] });
+    }
+  }
+}
+
 /**
  * Queue consumer for both `notify` and its dead-letter queue.
  *
@@ -192,6 +246,10 @@ const markSent = (env: WorkerEnv, key: string) =>
 export async function handleNotifyBatch(batch: MessageBatch<NotifyMessage>, env: WorkerEnv) {
   const isDlq = batch.queue === env.NOTIFY_DLQ_NAME;
   for (const msg of batch.messages) {
+    if (msg.body.subscriber) {
+      await handleSubscriberMessage(env, msg, isDlq);
+      continue;
+    }
     const original = msg.body;
     const asEmail = { m: otherChannel(env, original), key: `fallback:${original.dedupeKey}` };
     // Which channel this attempt uses.

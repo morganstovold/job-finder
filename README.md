@@ -59,38 +59,6 @@ you get one "scraper broken" alert. AMR and Sac City Fire always have listings, 
 suddenly returns none, that counts as a failure too (a broken parser looks like an empty board). It
 still gets checked every minute, since the board might really be empty.
 
-### Announcement emails (the early warning)
-
-Sac Fire emails its interest list _before_ a posting exists ("single-role EMT" or "Fire Recruit"
-applications open 11/16 at 12:01 AM), sometimes months ahead. The scraper can't see a posting that isn't up yet, so
-those emails go to **`announce@morgannstovold.com`**, which Cloudflare Email Routing hands to this Worker
-(it's on morgannstovold.com because stovold.dev's mail is Google Workspace; see Setup):
-
-1. The email is always forwarded to `NOTIFY_EMAIL` first (so you see "confirm your subscription"
-   links, and nothing is lost if parsing fails).
-2. If the sender is in `ANNOUNCERS` (`src/config.ts`), it's categorized like a job: the subject goes
-   through the title filter, then the body counts only on strong phrases ("single-role", "EMS
-   trainee", "Fire Service EMT" → EMT; "firefighter trainee/recruit", "fire recruit" → FF Recruit,
-   with the same paramedic-only and lateral excludes). A body that merely says "EMT certification
-   required" doesn't count. Matches are stored in D1 (`announcements`) with their category and the
-   opening date/time if one is stated (read as Pacific time; a date with no time counts as midnight;
-   dates after "through", "until", "closes", "deadline"… are closing dates and are ignored).
-3. You get a push right away: "Sac City Fire: single-role EMT opening announced - opens Mon 11/16
-   12:01 AM" (or "Fire Recruit opening announced", or "date not stated").
-4. That agency's boards are checked immediately, in case the posting is already live.
-5. A durable Cloudflare Workflow per announcement then pushes reminders at **24h, 3h and 10m
-   before** opening (`REMINDERS_MIN` in `src/config.ts`). The ones within an hour of opening are
-   priority 2 (repeat until acknowledged); the rest are priority 1. Reminders whose time had already
-   passed when the email arrived are skipped. Then it waits for the posting. When the per-minute
-   scraper finds a new job of the same category on that agency's board, it's alerted as **"OPEN NOW
-   -"** at priority 2 and the announcement is marked confirmed. With no date stated it's watched for 270 days; otherwise
-   until 30 days after opening.
-
-Active announcements show at the top of the dashboard. To add another agency's list, add an entry to
-`ANNOUNCERS` with its sender pattern and the `SOURCES` names to watch. `REMINDER_OFFSETS_MIN` in
-`.env` overrides the reminder list (minutes before opening), e.g. `6,3,2,1` to test on an
-announcement a few minutes out.
-
 ### Alert priority and delivery
 
 Push priority depends on the job type (`PRIORITY` in `src/config.ts`), not the board:
@@ -98,8 +66,6 @@ Push priority depends on the job type (`PRIORITY` in `src/config.ts`), not the b
 - **911 EMT positions: 2 (emergency).** Repeats every 30s until you acknowledge it, from any board.
 - **Firefighter trainee/recruit openings: 0 (normal).** A regular notification that respects your
   Pushover quiet hours: nice to know, not urgent.
-- **Announcements:** an EMT announcement pushes at 1 (high, sounds through quiet hours) and its
-  reminders go to 2 within an hour of opening. FF recruit announcements and their reminders stay at 0.
 
 Alerts never go out directly. Each one (a push per job, so tapping opens its apply page, plus one
 summary email) is a message on the `notify` Cloudflare Queue:
@@ -113,40 +79,54 @@ summary email) is a message on the `notify` Cloudflare Queue:
 Queues deliver at least once, so each alert's dedupe key is recorded in D1 (`sent`) and repeats are
 skipped.
 
+### Alerts for other people
+
+The dashboard's **Get alerts** section lets anyone subscribe:
+
+- **Email:** address plus checkboxes (911 EMT jobs, firefighter recruit openings), behind a
+  Cloudflare Turnstile spam check. It's double opt-in: they get a "Confirm your EMT Job Watch alerts"
+  email, and nothing else is sent until they click it. Every alert email carries "change what you
+  get" and "unsubscribe" links plus a one-click `List-Unsubscribe` header. The unsubscribe link
+  shows a confirm button (mail scanners open links on their own, so a bare link must not
+  unsubscribe anyone). Confirm/manage emails go out at most once per 10 minutes per address.
+- **Push:** through [Pushover subscriptions](https://pushover.net/api/subscriptions). They install
+  Pushover, pick types and tap Subscribe; Pushover sends them back with their own key, which is
+  checked with Pushover before it's stored. They stop from the Pushover app.
+
+Subscribers get their own copy of each alert (one email per subscriber with only their types, or
+one push per job at high priority for EMT and normal for FF recruit, never emergency). Their
+messages ride the same queue as yours but never fall back to your Pushover or inbox: a few tries,
+then dropped. Cloudflare's daily sending cap for new accounts applies to subscriber emails only
+(mail to your verified address doesn't count), and a send that hits it is dropped, not retried.
+Subscribers are stored in D1 (`subscribers`).
+
 ## Setup
 
 1. **Email.** In the Cloudflare dashboard (Email → Email Routing → **Destination addresses**), add the
    inbox you want alerts in and click the verification link Cloudflare emails you. Alerts are sent
-   from `jobs@stovold.dev`. Sending is free.
-   **Don't enable Email Routing on stovold.dev itself:** its mail (morgan@stovold.dev) is Google
-   Workspace, and enabling routing there would replace its MX records. Inbound announcement mail uses
-   morgannstovold.com instead, which has no other mail.
+   from `no-reply@mail.morgannstovold.com`: deploying registers `mail.morgannstovold.com` with
+   Cloudflare Email Sending, which adds DKIM/SPF/bounce records to that subdomain only, so
+   morgannstovold.com itself needs no mail setup.
+   **Don't enable Email Routing on stovold.dev:** its mail (morgan@stovold.dev) is Google Workspace,
+   and enabling routing there would replace its MX records.
 2. **Push (optional, the "SMS").** Install [Pushover](https://pushover.net) (iOS/Android, $5 one-time
    after a 30-day trial) and log in. Copy your **user key** from the Pushover dashboard, then create an
    application ("Create an Application/API Token") and copy its **API token**. Each alert links to the
-   job's apply page, with a Dashboard link in the message. Alert priority is set per board (see above).
-3. **Announcements.** Deploying enables Email Routing on morgannstovold.com (adds Cloudflare's MX/SPF
-   records there) and creates the `announce@morgannstovold.com` → Worker rule (prod only).
-   Sign up for Sac Fire's hiring alerts (on its
-   [single-role EMT page](https://www.cityofsacramento.gov/fire/join-sacramento-fire/career-paths/ems-single-role))
-   with `announce@morgannstovold.com`, then click the confirmation link in the forwarded email. When the
-   first real announcement arrives, check its sender and tighten `from` in `ANNOUNCERS` if needed.
-   Other agencies' lists need their own `ANNOUNCERS` entry once you know their sender.
-   **Testing:** set `ANNOUNCE_TEST_FROM` in `.env` to your personal address and deploy. Mail from it
-   is treated as a "Test" announcement (no boards linked, so it can't mark a real posting "OPEN NOW").
-   Remove it when you're done, and cancel the test announcement (below) so its reminders don't fire.
-4. Copy `.env.example` to `.env` and fill in `NOTIFY_EMAIL`, `PUSHOVER_USER`, `PUSHOVER_TOKEN`, and `ADMIN_KEY`.
+   job's apply page, with a Dashboard link in the message. Alert priority is set per job type (see above).
+3. **Push signups for others (optional).** On pushover.net, open your application and choose
+   **Create a Subscription**. Copy the subscription URL it gives you into `PUSHOVER_SUBSCRIBE_URL`.
+   Without it the dashboard only offers email signups.
+4. Copy `.env.example` to `.env` and fill in `NOTIFY_EMAIL`, `PUSHOVER_USER`, `PUSHOVER_TOKEN`, and
+   `ADMIN_KEY` (and `PUSHOVER_SUBSCRIBE_URL` from step 3).
 5. Deploy:
 
    ```bash
    bun run deploy
    ```
 
-6. Test: visit `https://jobs.stovold.dev/test?key=<ADMIN_KEY>` to send a test alert through the
-   queue (add `&priority=2` to try an emergency push), or
-   `/run?key=<ADMIN_KEY>` to run a check now. `/announcements/cancel?announcer=Test&key=<ADMIN_KEY>`
-   (or `?id=N`) cancels announcements: stops their reminders and removes them from the dashboard. `/` is a small dashboard of recent matches and
-   board health.
+6. Test: visit `https://jobs.morgannstovold.com/test?key=<ADMIN_KEY>` to send a test alert through
+   the queue (add `&priority=2` to try an emergency push), or `/run?key=<ADMIN_KEY>` to run a check
+   now. `/` is the dashboard of recent matches and board health.
 
 ## Commands
 

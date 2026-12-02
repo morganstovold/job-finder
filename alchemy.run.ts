@@ -4,16 +4,20 @@ import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 
-const DOMAIN = "jobs.stovold.dev";
+// Cloudflare's published Turnstile test keys: always pass, any hostname. Used outside prod.
+const TEST_TURNSTILE = {
+  sitekey: "1x00000000000000000000AA",
+  secret: Redacted.make("1x0000000000000000000000000000000AA"),
+};
+
+const ZONE = "morgannstovold.com";
+const DOMAIN = `jobs.${ZONE}`;
 /**
- * Inbound announcement mail lives on morgannstovold.com, which has no other mail. NOT stovold.dev: its
- * MX points at Google Workspace (morgan@stovold.dev), so mail sent there never reaches Cloudflare, and
- * enabling Cloudflare Email Routing there would replace those MX records and break that inbox.
- * (Outbound alerts still send fine from jobs@stovold.dev.)
+ * Alert emails are sent from the Cloudflare Email Sending subdomain mail.morgannstovold.com (set up in
+ * the dashboard, not managed here). Its DKIM/SPF/bounce records live on that subdomain only, so
+ * morgannstovold.com itself needs no mail setup.
  */
-const ANNOUNCE_DOMAIN = "morgannstovold.com";
-/** Inbound address for agency interest-list emails ("applications open 11/16 at 12:01 AM"). */
-const ANNOUNCE_ADDRESS = `announce@${ANNOUNCE_DOMAIN}`;
+const MAIL_DOMAIN = `mail.${ZONE}`;
 
 /**
  * Every outbound alert goes through `notify` (retried with backoff); messages that exhaust their
@@ -33,8 +37,12 @@ export const Worker = Cloudflare.Worker(
     // Only prod claims the custom domain, so `bun run dev` / other stages don't fight over it.
     const isProd = (yield* Alchemy.Stage) === "prod";
     const { queue, dlq } = yield* NotifyQueues;
+    // Bot check on the public email signup form.
+    const turnstile = isProd
+      ? yield* Cloudflare.Turnstile.Widget("SubscribeForm", { domains: [DOMAIN], mode: "managed" })
+      : TEST_TURNSTILE;
     return {
-      main: "./src/index.ts",
+      main: "./src/worker.ts",
       domain: isProd ? DOMAIN : undefined,
       // Every minute: postings can close within 15 minutes. Each board's own pace is in src/config.ts.
       crons: ["* * * * *"],
@@ -42,22 +50,20 @@ export const Worker = Cloudflare.Worker(
         DB: Cloudflare.D1.Database("JobsDb", { migrations: "./migrations" }),
         NOTIFY: queue,
         NOTIFY_DLQ_NAME: dlq.queueName,
-        // One durable instance per announcement email: reminders before it opens, then waits for the posting.
-        ANNOUNCE_WF: Cloudflare.Workflow<{ announcementId: number }>("AnnouncementWorkflow", {
-          className: "AnnouncementWorkflow",
-        }),
-        // Optional: one personal address allowed to send test announcements (see README).
-        ANNOUNCE_TEST_FROM: Config.String("ANNOUNCE_TEST_FROM").pipe(Config.withDefault("")),
-        // Optional override of REMINDERS_MIN (src/config.ts): minutes before opening, e.g. "1440,180,30,5".
-        REMINDER_OFFSETS_MIN: Config.String("REMINDER_OFFSETS_MIN").pipe(Config.withDefault("")),
-        // Cloudflare Email Routing send_email binding - free; the recipient must be a
-        // verified destination address on the account.
+        // Cloudflare send_email binding (sends from MAIL_DOMAIN); the recipient must be a verified
+        // destination address on the account.
         EMAIL: Cloudflare.Email.SendEmail("Email"),
         NOTIFY_EMAIL: Config.String("NOTIFY_EMAIL"),
-        FROM_EMAIL: Config.String("FROM_EMAIL").pipe(Config.withDefault("jobs@stovold.dev")),
+        // Sender for alert emails; must be on the sending subdomain (MAIL_DOMAIN).
+        FROM_EMAIL: Config.String("FROM_EMAIL").pipe(Config.withDefault(`no-reply@${MAIL_DOMAIN}`)),
         // Optional Pushover push alerts: app API token + your user key. Leave empty to disable.
         PUSHOVER_TOKEN: Config.Redacted("PUSHOVER_TOKEN").pipe(Config.withDefault(Redacted.make(""))),
         PUSHOVER_USER: Config.Redacted("PUSHOVER_USER").pipe(Config.withDefault(Redacted.make(""))),
+        TURNSTILE_SITE_KEY: turnstile.sitekey,
+        TURNSTILE_SECRET: turnstile.secret,
+        // Optional: Pushover subscription URL (pushover.net → your app → Subscriptions) that lets other
+        // people sign up for push alerts. Empty hides the push signup.
+        PUSHOVER_SUBSCRIBE_URL: Config.String("PUSHOVER_SUBSCRIBE_URL").pipe(Config.withDefault("")),
         // Optional: enables /run?key=… and /test?key=…
         ADMIN_KEY: Config.String("ADMIN_KEY").pipe(Config.withDefault("")),
         // The worker's public URL - cron runs have no request to learn it from. Linked from push alerts.
@@ -88,18 +94,6 @@ export default Alchemy.Stack(
       scriptName: worker.workerName,
       settings: { batchSize: 10, maxWaitTimeMs: 1000, maxRetries: 2 },
     });
-    if ((yield* Alchemy.Stage) === "prod") {
-      // Cloudflare Email Routing on ANNOUNCE_DOMAIN so it can receive announce@. Adds Cloudflare's
-      // MX/SPF records to morgannstovold.com (which had no mail records).
-      yield* Cloudflare.Email.Routing("AnnounceRouting", { zone: ANNOUNCE_DOMAIN });
-      // announce@morgannstovold.com -> this Worker's email() handler.
-      yield* Cloudflare.Email.Rule("AnnounceRoute", {
-        zone: ANNOUNCE_DOMAIN,
-        name: "EMT Job Watch announcements",
-        matchers: [{ type: "literal", field: "to", value: ANNOUNCE_ADDRESS }],
-        actions: [{ type: "worker", value: [worker.workerName] }],
-      });
-    }
     return { url: worker.url };
   }),
 );

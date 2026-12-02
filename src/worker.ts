@@ -1,10 +1,10 @@
 import type { WorkerEnv } from "../alchemy.run.ts";
-import { cancelAnnouncements, handleAnnouncementEmail } from "./announce.ts";
 import { HOME, SOURCES } from "./config.ts";
-import { dashboard } from "./dashboard.ts";
+import { dashboard, FAVICON_SVG } from "./dashboard.ts";
 import { claimAndNotify, TOUCH_EVERY_MS } from "./jobs.ts";
 import { enqueue, handleNotifyBatch, jobMessages, type NotifyMessage } from "./notify.ts";
 import { fetchSource } from "./sources.ts";
+import { handleSubscriberRoute } from "./subscribers.ts";
 import type { Job } from "./types.ts";
 
 /** Alert once if a board has been failing for this long (scrapers break silently). */
@@ -144,16 +144,6 @@ export default {
     const authed = !!env.ADMIN_KEY && url.searchParams.get("key") === env.ADMIN_KEY;
 
     if (url.pathname === "/run" && authed) return Response.json(await run(env, { manual: true }));
-    if (url.pathname === "/announcements/cancel" && authed) {
-      const id = url.searchParams.get("id");
-      const announcer = url.searchParams.get("announcer");
-      if (!id && !announcer) return new Response("pass ?id= or ?announcer=\n", { status: 400 });
-      const cancelled = await cancelAnnouncements(env, {
-        id: id ? Number(id) : undefined,
-        announcer: announcer ?? undefined,
-      });
-      return Response.json({ cancelled });
-    }
     if (url.pathname === "/test" && authed) {
       // Goes through the notify Queue like a real alert. A fresh id each time so dedupe doesn't skip it.
       const id = `test:${Date.now()}`;
@@ -178,6 +168,13 @@ export default {
       return new Response(`queued (priority ${priority})\n`);
     }
     if (url.pathname === "/") return dashboard(env);
+    const subscriberPage = await handleSubscriberRoute(request, env, url);
+    if (subscriberPage) return subscriberPage;
+    // Browsers also ask for /favicon.ico on their own; answer both with the SVG.
+    if (url.pathname === "/favicon.svg" || url.pathname === "/favicon.ico")
+      return new Response(FAVICON_SVG, {
+        headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" },
+      });
     return new Response("not found\n", { status: 404 });
   },
 
@@ -187,11 +184,5 @@ export default {
 
   async queue(batch: MessageBatch<NotifyMessage>, env: WorkerEnv): Promise<void> {
     await handleNotifyBatch(batch, env);
-  },
-
-  // announce@morgannstovold.com: agency interest-list emails, the early warning before a posting exists.
-  async email(message: ForwardableEmailMessage, env: WorkerEnv): Promise<void> {
-    const result = await handleAnnouncementEmail(message, env);
-    console.log(`announce@ from ${message.from}: ${JSON.stringify(result)}`);
   },
 };
